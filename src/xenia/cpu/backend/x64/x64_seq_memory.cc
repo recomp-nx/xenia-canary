@@ -14,6 +14,7 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/memory.h"
 #include "xenia/cpu/backend/x64/x64_backend.h"
+#include "xenia/cpu/backend/x64/x64_memtrace.h"
 #include "xenia/cpu/backend/x64/x64_op.h"
 #include "xenia/cpu/backend/x64/x64_stack_layout.h"
 #include "xenia/cpu/backend/x64/x64_tracers.h"
@@ -48,7 +49,7 @@ void LoadModStore::Consume() {
   store->backend_flags |= INSTR_X64_FLAGS_ELIMINATED;
 }
 static bool GetLoadModStore(const hir::Instr* loadinsn, LoadModStore* out) {
-  if (IsTracingData()) {
+  if (IsTracingData() || MemTraceEnabled()) {  // memtrace: each access its own
     return false;
   }
   // if (!loadinsn->dest->HasSingleUse()) {
@@ -295,8 +296,41 @@ RegExp ComputeMemoryAddressOffset(X64Emitter& e, const T& guest,
   }
 }
 
+// memtrace (x64_memtrace.h): a call in front of a guest memory access, only
+// with --memtrace. rdx (param 0): the access's host address, r8 (param 1): the
+// guest instruction, the size and the kind. It skips the call unless a recording
+// runs (a byte the call's owner sets). At the start of a sequence: rax, rdx and
+// r8 are scratch there, and the thunk keeps every register the allocator uses.
+static void EmitMemTraceCall(X64Emitter& e, uint32_t size, uint32_t flags) {
+  Xbyak::Label& skip = e.NewCachedLabel();
+  e.mov(e.rax, reinterpret_cast<uint64_t>(MemTraceRecordingFlag()));
+  e.cmp(e.byte[e.rax], 0);
+  e.je(skip, X64Emitter::T_NEAR);
+  e.mov(e.GetNativeParam(1), uint64_t(e.current_guest_address()) |
+                                 (uint64_t(size) << 32) |
+                                 (uint64_t(flags) << 48));
+  e.CallNativeSafe(reinterpret_cast<void*>(MemTraceAccess));
+  e.L(skip);
+}
+template <typename T>
+static void EmitMemTrace(X64Emitter& e, const T& guest, uint32_t size,
+                         uint32_t flags) {
+  if (!MemTraceEnabled()) return;
+  e.lea(e.GetNativeParam(0), e.ptr[ComputeMemoryAddress(e, guest)]);
+  EmitMemTraceCall(e, size, flags);
+}
+template <typename T, typename U>
+static void EmitMemTraceOffset(X64Emitter& e, const T& guest, const U& offset,
+                               uint32_t size, uint32_t flags) {
+  if (!MemTraceEnabled()) return;
+  e.lea(e.GetNativeParam(0),
+        e.ptr[ComputeMemoryAddressOffset(e, guest, offset)]);
+  EmitMemTraceCall(e, size, flags);
+}
+
 struct LVL_V128 : Sequence<LVL_V128, I<OPCODE_LVL, V128Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 16, kMemTraceVector);
     e.mov(e.edx, 0xf);
 
     e.lea(e.rcx, e.ptr[ComputeMemoryAddress(e, i.src1)]);
@@ -324,6 +358,7 @@ EMITTER_OPCODE_TABLE(OPCODE_LVL, LVL_V128);
 
 struct LVR_V128 : Sequence<LVR_V128, I<OPCODE_LVR, V128Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 16, kMemTraceVector);
     Xbyak::Label endpoint{};
     // todo: bailout instead? dont know how frequently the zero skip happens
     e.vpxor(i.dest, i.dest);
@@ -388,6 +423,7 @@ static void EmitPartialVectorStore(X64Emitter& e) {
 
 struct STVL_V128 : Sequence<STVL_V128, I<OPCODE_STVL, VoidOp, I64Op, V128Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 16, kMemTraceVector | kMemTraceStore);
     e.lea(e.rax, e.ptr[ComputeMemoryAddress(e, i.src1)]);
     e.mov(e.ecx, 15);
     e.and_(e.ecx, e.eax);
@@ -412,6 +448,7 @@ EMITTER_OPCODE_TABLE(OPCODE_STVL, STVL_V128);
 
 struct STVR_V128 : Sequence<STVR_V128, I<OPCODE_STVR, VoidOp, I64Op, V128Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 16, kMemTraceVector | kMemTraceStore);
     Xbyak::Label skipper{};
     e.mov(e.ecx, 15);
     e.lea(e.rax, e.ptr[ComputeMemoryAddress(e, i.src1)]);
@@ -452,6 +489,7 @@ static void EmitAwaitClaimedGranule(X64Emitter& e, const I64Op& src) {
 struct RESERVED_LOAD_INT32
     : Sequence<RESERVED_LOAD_INT32, I<OPCODE_RESERVED_LOAD, I32Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 4, kMemTraceReserved);
     // should use phys addrs, not virtual addrs!
 
     // try_acquire_reservation_helper_ doesnt spoil rax
@@ -478,6 +516,7 @@ struct RESERVED_LOAD_INT32
 struct RESERVED_LOAD_INT64
     : Sequence<RESERVED_LOAD_INT64, I<OPCODE_RESERVED_LOAD, I64Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 8, kMemTraceReserved);
     // try_acquire_reservation_helper_ doesnt spoil rax
     e.lea(e.rax, e.ptr[ComputeMemoryAddress(e, i.src1)]);
     if (i.src1.is_constant) {
@@ -509,6 +548,7 @@ struct RESERVED_STORE_INT32
     : Sequence<RESERVED_STORE_INT32,
                I<OPCODE_RESERVED_STORE, I8Op, I64Op, I32Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 4, kMemTraceReserved | kMemTraceStore);
     // ecx = guest addr
     // r9 = host addr
     // r8 = value
@@ -533,6 +573,7 @@ struct RESERVED_STORE_INT64
     : Sequence<RESERVED_STORE_INT64,
                I<OPCODE_RESERVED_STORE, I8Op, I64Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 8, kMemTraceReserved | kMemTraceStore);
     if (i.src1.is_constant) {
       e.mov(e.ecx, static_cast<uint32_t>(i.src1.constant()));
     } else {
@@ -559,6 +600,7 @@ struct ATOMIC_COMPARE_EXCHANGE_I32
     : Sequence<ATOMIC_COMPARE_EXCHANGE_I32,
                I<OPCODE_ATOMIC_COMPARE_EXCHANGE, I8Op, I64Op, I32Op, I32Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 4, kMemTraceReserved | kMemTraceStore);
     e.mov(e.eax, i.src2);
     if (xe::memory::allocation_granularity() > 0x1000) {
       // Emulate the 4 KB physical address offset in 0xE0000000+ when can't do
@@ -589,6 +631,7 @@ struct ATOMIC_COMPARE_EXCHANGE_I64
     : Sequence<ATOMIC_COMPARE_EXCHANGE_I64,
                I<OPCODE_ATOMIC_COMPARE_EXCHANGE, I8Op, I64Op, I64Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 8, kMemTraceReserved | kMemTraceStore);
     e.mov(e.rax, i.src2);
     if (xe::memory::allocation_granularity() > 0x1000) {
       // Emulate the 4 KB physical address offset in 0xE0000000+ when can't do
@@ -1240,6 +1283,7 @@ static T MMIOAwareLoad(void* _ctx, unsigned int guestaddr) {
 struct LOAD_OFFSET_I8
     : Sequence<LOAD_OFFSET_I8, I<OPCODE_LOAD_OFFSET, I8Op, I64Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTraceOffset(e, i.src1, i.src2, 1, 0);
     auto addr = ComputeMemoryAddressOffset(e, i.src1, i.src2);
     e.mov(i.dest, e.byte[addr]);
   }
@@ -1248,6 +1292,7 @@ struct LOAD_OFFSET_I8
 struct LOAD_OFFSET_I16
     : Sequence<LOAD_OFFSET_I16, I<OPCODE_LOAD_OFFSET, I16Op, I64Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTraceOffset(e, i.src1, i.src2, 2, 0);
     auto addr = ComputeMemoryAddressOffset(e, i.src1, i.src2);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (e.IsFeatureEnabled(kX64EmitMovbe)) {
@@ -1265,6 +1310,7 @@ struct LOAD_OFFSET_I16
 struct LOAD_OFFSET_I32
     : Sequence<LOAD_OFFSET_I32, I<OPCODE_LOAD_OFFSET, I32Op, I64Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTraceOffset(e, i.src1, i.src2, 4, 0);
     if (IsPossibleMMIOInstruction(e, i.instr)) {
       void* addrptr = reinterpret_cast<void*>(&MMIOAwareLoad<uint32_t, false>);
 
@@ -1337,6 +1383,7 @@ struct LOAD_OFFSET_I32
 struct LOAD_OFFSET_I64
     : Sequence<LOAD_OFFSET_I64, I<OPCODE_LOAD_OFFSET, I64Op, I64Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTraceOffset(e, i.src1, i.src2, 8, 0);
     auto addr = ComputeMemoryAddressOffset(e, i.src1, i.src2);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (e.IsFeatureEnabled(kX64EmitMovbe)) {
@@ -1360,6 +1407,7 @@ struct STORE_OFFSET_I8
     : Sequence<STORE_OFFSET_I8,
                I<OPCODE_STORE_OFFSET, VoidOp, I64Op, I64Op, I8Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTraceOffset(e, i.src1, i.src2, 1, kMemTraceStore);
     auto addr = ComputeMemoryAddressOffset(e, i.src1, i.src2);
 
     if (i.src3.is_constant) {
@@ -1374,6 +1422,7 @@ struct STORE_OFFSET_I16
     : Sequence<STORE_OFFSET_I16,
                I<OPCODE_STORE_OFFSET, VoidOp, I64Op, I64Op, I16Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTraceOffset(e, i.src1, i.src2, 2, kMemTraceStore);
     auto addr = ComputeMemoryAddressOffset(e, i.src1, i.src2);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (i.src3.is_constant) {
@@ -1404,6 +1453,7 @@ struct STORE_OFFSET_I32
     : Sequence<STORE_OFFSET_I32,
                I<OPCODE_STORE_OFFSET, VoidOp, I64Op, I64Op, I32Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTraceOffset(e, i.src1, i.src2, 4, kMemTraceStore);
     if (IsPossibleMMIOInstruction(e, i.instr)) {
       void* addrptr = reinterpret_cast<void*>(&MMIOAwareStore<uint32_t, false>);
 
@@ -1496,6 +1546,7 @@ struct STORE_OFFSET_I64
     : Sequence<STORE_OFFSET_I64,
                I<OPCODE_STORE_OFFSET, VoidOp, I64Op, I64Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTraceOffset(e, i.src1, i.src2, 8, kMemTraceStore);
     auto addr = ComputeMemoryAddressOffset(e, i.src1, i.src2);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (i.src3.is_constant) {
@@ -1525,6 +1576,7 @@ EMITTER_OPCODE_TABLE(OPCODE_STORE_OFFSET, STORE_OFFSET_I8, STORE_OFFSET_I16,
 // ============================================================================
 struct LOAD_I8 : Sequence<LOAD_I8, I<OPCODE_LOAD, I8Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 1, 0);
     auto addr = ComputeMemoryAddress(e, i.src1);
     e.mov(i.dest, e.byte[addr]);
     if (IsTracingData()) {
@@ -1536,6 +1588,7 @@ struct LOAD_I8 : Sequence<LOAD_I8, I<OPCODE_LOAD, I8Op, I64Op>> {
 };
 struct LOAD_I16 : Sequence<LOAD_I16, I<OPCODE_LOAD, I16Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 2, 0);
     auto addr = ComputeMemoryAddress(e, i.src1);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (e.IsFeatureEnabled(kX64EmitMovbe)) {
@@ -1556,6 +1609,7 @@ struct LOAD_I16 : Sequence<LOAD_I16, I<OPCODE_LOAD, I16Op, I64Op>> {
 };
 struct LOAD_I32 : Sequence<LOAD_I32, I<OPCODE_LOAD, I32Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 4, 0);
     if (IsPossibleMMIOInstruction(e, i.instr)) {
       void* addrptr = reinterpret_cast<void*>(&MMIOAwareLoad<uint32_t, false>);
 
@@ -1620,6 +1674,7 @@ struct LOAD_I32 : Sequence<LOAD_I32, I<OPCODE_LOAD, I32Op, I64Op>> {
 };
 struct LOAD_I64 : Sequence<LOAD_I64, I<OPCODE_LOAD, I64Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 8, 0);
     auto addr = ComputeMemoryAddress(e, i.src1);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (e.IsFeatureEnabled(kX64EmitMovbe)) {
@@ -1640,6 +1695,7 @@ struct LOAD_I64 : Sequence<LOAD_I64, I<OPCODE_LOAD, I64Op, I64Op>> {
 };
 struct LOAD_F32 : Sequence<LOAD_F32, I<OPCODE_LOAD, F32Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 4, 0);
     auto addr = ComputeMemoryAddress(e, i.src1);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       // Load as integer, byte-swap, move to XMM.
@@ -1658,6 +1714,7 @@ struct LOAD_F32 : Sequence<LOAD_F32, I<OPCODE_LOAD, F32Op, I64Op>> {
 };
 struct LOAD_F64 : Sequence<LOAD_F64, I<OPCODE_LOAD, F64Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 8, 0);
     auto addr = ComputeMemoryAddress(e, i.src1);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       // Load as integer, byte-swap, move to XMM.
@@ -1676,6 +1733,7 @@ struct LOAD_F64 : Sequence<LOAD_F64, I<OPCODE_LOAD, F64Op, I64Op>> {
 };
 struct LOAD_V128 : Sequence<LOAD_V128, I<OPCODE_LOAD, V128Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 16, kMemTraceVector);
     auto addr = ComputeMemoryAddress(e, i.src1);
     // TODO(benvanik): we should try to stick to movaps if possible.
     e.vmovdqa(i.dest, e.ptr[addr]);
@@ -1699,6 +1757,7 @@ EMITTER_OPCODE_TABLE(OPCODE_LOAD, LOAD_I8, LOAD_I16, LOAD_I32, LOAD_I64,
 // Note: most *should* be aligned, but needs to be checked!
 struct STORE_I8 : Sequence<STORE_I8, I<OPCODE_STORE, VoidOp, I64Op, I8Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 1, kMemTraceStore);
     auto addr = ComputeMemoryAddress(e, i.src1);
     if (i.src2.is_constant) {
       e.mov(e.byte[addr], i.src2.constant());
@@ -1715,6 +1774,7 @@ struct STORE_I8 : Sequence<STORE_I8, I<OPCODE_STORE, VoidOp, I64Op, I8Op>> {
 };
 struct STORE_I16 : Sequence<STORE_I16, I<OPCODE_STORE, VoidOp, I64Op, I16Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 2, kMemTraceStore);
     auto addr = ComputeMemoryAddress(e, i.src1);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (i.src2.is_constant) {
@@ -1744,6 +1804,7 @@ struct STORE_I16 : Sequence<STORE_I16, I<OPCODE_STORE, VoidOp, I64Op, I16Op>> {
 };
 struct STORE_I32 : Sequence<STORE_I32, I<OPCODE_STORE, VoidOp, I64Op, I32Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 4, kMemTraceStore);
     if (IsPossibleMMIOInstruction(e, i.instr)) {
       void* addrptr = reinterpret_cast<void*>(&MMIOAwareStore<uint32_t, false>);
 
@@ -1824,6 +1885,7 @@ struct STORE_I32 : Sequence<STORE_I32, I<OPCODE_STORE, VoidOp, I64Op, I32Op>> {
 };
 struct STORE_I64 : Sequence<STORE_I64, I<OPCODE_STORE, VoidOp, I64Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 8, kMemTraceStore);
     auto addr = ComputeMemoryAddress(e, i.src1);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (i.src2.is_constant) {
@@ -1854,6 +1916,7 @@ struct STORE_I64 : Sequence<STORE_I64, I<OPCODE_STORE, VoidOp, I64Op, I64Op>> {
 };
 struct STORE_F32 : Sequence<STORE_F32, I<OPCODE_STORE, VoidOp, I64Op, F32Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 4, kMemTraceStore);
     auto addr = ComputeMemoryAddress(e, i.src1);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (i.src2.is_constant) {
@@ -1881,6 +1944,7 @@ struct STORE_F32 : Sequence<STORE_F32, I<OPCODE_STORE, VoidOp, I64Op, F32Op>> {
 };
 struct STORE_F64 : Sequence<STORE_F64, I<OPCODE_STORE, VoidOp, I64Op, F64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 8, kMemTraceStore);
     auto addr = ComputeMemoryAddress(e, i.src1);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (i.src2.is_constant) {
@@ -1910,6 +1974,7 @@ struct STORE_F64 : Sequence<STORE_F64, I<OPCODE_STORE, VoidOp, I64Op, F64Op>> {
 struct STORE_V128
     : Sequence<STORE_V128, I<OPCODE_STORE, VoidOp, I64Op, V128Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, 16, kMemTraceVector | kMemTraceStore);
     auto addr = ComputeMemoryAddress(e, i.src1);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (i.src2.is_constant) {
@@ -1945,6 +2010,12 @@ struct CACHE_CONTROL
     : Sequence<CACHE_CONTROL,
                I<OPCODE_CACHE_CONTROL, VoidOp, I64Op, OffsetOp>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    if (CacheControlType(i.instr->flags) ==
+            CacheControlType::CACHE_CONTROL_TYPE_DATA_TOUCH ||
+        CacheControlType(i.instr->flags) ==
+            CacheControlType::CACHE_CONTROL_TYPE_DATA_TOUCH_FOR_STORE) {
+      EmitMemTrace(e, i.src1, uint32_t(i.src2.value), kMemTracePrefetch);
+    }
     bool is_clflush = false, is_prefetch = false, is_prefetchw = false;
     switch (CacheControlType(i.instr->flags)) {
       case CacheControlType::CACHE_CONTROL_TYPE_DATA_TOUCH_FOR_STORE:
@@ -2070,6 +2141,7 @@ struct MEMSET_I64_I8_I64
     : Sequence<MEMSET_I64_I8_I64,
                I<OPCODE_MEMSET, VoidOp, I64Op, I8Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitMemTrace(e, i.src1, uint32_t(i.src3.constant()), kMemTraceStore);
     assert_true(i.src2.is_constant);
     assert_true(i.src3.is_constant);
     assert_true(i.src2.constant() == 0);

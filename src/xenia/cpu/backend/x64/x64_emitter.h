@@ -286,6 +286,9 @@ class X64Emitter : public Xbyak::CodeGenerator {
   Xbyak::Label& epilog_label() { return *epilog_label_; }
 
   void MarkSourceOffset(const hir::Instr* i);
+  // memtrace: the guest instruction the code being emitted belongs to (the
+  // last SOURCE_OFFSET).
+  uint32_t current_guest_address() const { return current_guest_address_; }
 
   void DebugBreak();
   void Trap(uint16_t trap_type = 0);
@@ -447,6 +450,7 @@ class X64Emitter : public Xbyak::CodeGenerator {
   Xbyak::util::Cpu cpu_;
   uint64_t feature_flags_ = 0;
   uint32_t current_guest_function_ = 0;
+  uint32_t current_guest_address_ = 0;  // memtrace
   Xbyak::Label* epilog_label_ = nullptr;
 
   hir::Instr* current_instr_ = nullptr;
